@@ -2,18 +2,21 @@
 """Idempotently start the Multica daemon and create/maintain the MyDaoDun agents.
 
 Run with any Python 3 (stdlib only):
-    python .claude/skills/multica-agent/sync.py            # daemon + skill + agents
+    python .claude/skills/multica-agent/sync.py                      # daemon + skills + agents
     python .claude/skills/multica-agent/sync.py --no-daemon
+    python .claude/skills/multica-agent/sync.py --import-design-skills  # also (re)import gd-* skills
 
 What it does:
   1. Ensures the local Multica daemon is running (registers this machine as a runtime).
-  2. Creates or updates the `cocos-creator-dev` workspace skill from the local skill dir.
+  2. Imports/updates the `cocos-creator-dev` workspace skill from the local skill dir.
+     With --import-design-skills, also imports the gd-* game-design suite from
+     MULTICA_DESIGN_SKILLS_DIR (a one-time-ish workspace bootstrap).
   3. Archives any legacy agents (renamed/replaced) so they don't linger.
   4. Creates or updates each MyDaoDun agent, pinned to this machine's runtime for the
-     agent's provider (Claude or Codex), and assigns the cocos-creator-dev skill to each.
+     agent's provider (Claude or Codex), and assigns its skill set.
 
-Constants (workspace + server) are MyDaoDun project values, not secrets. MULTICA_BIN is
-machine-specific: set it in the environment, else the common install path is used.
+Constants (workspace + server) are MyDaoDun project values, not secrets. MULTICA_BIN and
+MULTICA_DESIGN_SKILLS_DIR are machine-specific: set them in the environment.
 """
 import json, os, shutil, socket, subprocess, sys, time
 from pathlib import Path
@@ -21,9 +24,16 @@ from pathlib import Path
 # --- project constants ---------------------------------------------------
 SERVER_URL = "https://multica.siki.moe"
 WORKSPACE_ID = "0b5030ce-e492-4e6a-a380-83a4c724e6d2"   # MyDaoDun workspace
-SKILL_NAME = "cocos-creator-dev"
+COCOS_SKILL = "cocos-creator-dev"
+DESIGN_PREFIX = "gd-"                                   # game-design skill suite
 CLAUDE_MODEL = "claude-opus-4-8"
 VISIBILITY = "workspace"
+
+# Source dir for the gd-* game-design skills (machine-specific; only needed when
+# running --import-design-skills). The skills live in the Innosense project.
+DESIGN_SKILLS_SRC = Path(os.environ.get(
+    "MULTICA_DESIGN_SKILLS_DIR",
+    r"E:\Perforce\DESKTOP-GKK8GOB_5968\Innosense\.claude\skills"))
 
 # Each developer gets their OWN set of agents in the shared MyDaoDun workspace, named
 # "<handle>'s <suffix>". The handle is derived from the Multica login (or
@@ -32,13 +42,16 @@ VISIBILITY = "workspace"
 #   provider : which local runtime to pin to (claude / codex).
 #   model    : agent model id, or None to use the runtime default (codex rejects --model).
 #   add_dir  : pass Claude Code's --add-dir to bind the project dir (Codex rejects it).
+#   skills   : which skill groups to assign — "cocos" and/or "design" (all gd-*).
 ROLES = [
+    {"key": "design", "suffix": "Game Design Claude", "instr": "game-design-instructions.md",
+     "provider": "claude", "model": CLAUDE_MODEL, "add_dir": True, "skills": ("cocos", "design")},
     {"key": "dev",    "suffix": "Game Dev Claude",    "instr": "game-dev-instructions.md",
-     "provider": "claude", "model": CLAUDE_MODEL, "add_dir": True},
-    {"key": "review", "suffix": "Code Review Claude", "instr": "code-review-instructions.md",
-     "provider": "claude", "model": CLAUDE_MODEL, "add_dir": True},
+     "provider": "claude", "model": CLAUDE_MODEL, "add_dir": True, "skills": ("cocos",)},
     {"key": "art",    "suffix": "Art Codex",          "instr": "art-instructions.md",
-     "provider": "codex",  "model": None,         "add_dir": False},
+     "provider": "codex",  "model": None,         "add_dir": False, "skills": ("cocos",)},
+    {"key": "review", "suffix": "Code Review Claude", "instr": "code-review-instructions.md",
+     "provider": "claude", "model": CLAUDE_MODEL, "add_dir": True, "skills": ("cocos",)},
 ]
 # Agents from earlier iterations to archive on sight (idempotent: skipped if absent).
 LEGACY_AGENT_NAMES = ["MyDaoDun Dev"]
@@ -46,7 +59,7 @@ LEGACY_AGENT_NAMES = ["MyDaoDun Dev"]
 SKILL_DIR = Path(__file__).resolve().parent                 # .../.claude/skills/multica-agent
 SKILLS_ROOT = SKILL_DIR.parent                              # .../.claude/skills
 PROJECT_ROOT = SKILLS_ROOT.parent.parent                    # E:\MyDaoDun
-COCOS_SKILL_DIR = SKILLS_ROOT / SKILL_NAME
+COCOS_SKILL_DIR = SKILLS_ROOT / COCOS_SKILL
 
 BIN = os.environ.get("MULTICA_BIN") or shutil.which("multica") \
     or r"C:\Users\ADMIN\.multica\bin\multica.exe"
@@ -95,7 +108,7 @@ def current_handle():
              f'"{BIN}" login --token mul_...  (or set MULTICA_AGENT_HANDLE)')
 
 
-# --- 1. daemon -----------------------------------------------------------
+# --- daemon / runtime ----------------------------------------------------
 def ensure_daemon():
     status = mc(["daemon", "status"], check=False).stdout
     if "running" not in status.lower():
@@ -121,51 +134,74 @@ def resolve_runtime(provider):
              f'"{BIN}" daemon start')
 
 
-# --- 2. skill ------------------------------------------------------------
-def parse_frontmatter(text):
+# --- skills --------------------------------------------------------------
+def parse_skill_md(text):
+    """Return (name, description, body) from a SKILL.md with YAML frontmatter."""
     text = norm(text)
+    name = desc = ""
+    body = text
     if text.startswith("---\n"):
         end = text.find("\n---\n", 4)
         if end != -1:
             fm, body = text[4:end], text[end + 5:].lstrip("\n")
-            desc = next((l.split(":", 1)[1].strip() for l in fm.splitlines()
-                         if l.startswith("description:")), "")
-            return desc, body
-    return "", text
+            for line in fm.splitlines():
+                if line.startswith("name:"):
+                    name = line.split(":", 1)[1].strip()
+                elif line.startswith("description:"):
+                    desc = line.split(":", 1)[1].strip()
+    return name, desc, body
 
 
-def ensure_skill():
-    skill_md = (COCOS_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
-    desc, body = parse_frontmatter(skill_md)
-    existing = find_by_name(mc_json(["skill", "list", "--output", "json"]), SKILL_NAME)
+def import_skill_dir(local_dir, skills_index):
+    """Create/update a workspace skill from a local skill dir.
+
+    Uploads SKILL.md as the skill content and every other file under the dir as a
+    skill file (relative path preserved), pruning files that no longer exist locally.
+    `skills_index` is the current `skill list` (to resolve create-vs-update by name).
+    Returns (name, id).
+    """
+    local_dir = Path(local_dir)
+    name, desc, body = parse_skill_md((local_dir / "SKILL.md").read_text(encoding="utf-8"))
+    name = name or local_dir.name
+    existing = find_by_name(skills_index, name)
     if existing:
         sid = existing["id"]
-        mc(["skill", "update", sid, "--description", desc, "--content", body,
-            "--output", "json"])
-        print(f"skill: updated {SKILL_NAME} ({sid})")
+        mc(["skill", "update", sid, "--description", desc, "--content", body, "--output", "json"])
+        action = "updated"
     else:
-        sid = mc_json(["skill", "create", "--name", SKILL_NAME, "--description", desc,
+        sid = mc_json(["skill", "create", "--name", name, "--description", desc,
                        "--content", body, "--output", "json"])["id"]
-        print(f"skill: created {SKILL_NAME} ({sid})")
+        action = "created"
 
-    local_refs = {}
-    refs_dir = COCOS_SKILL_DIR / "references"
-    if refs_dir.is_dir():
-        for ref in sorted(refs_dir.glob("*.md")):
-            path = f"references/{ref.name}"
-            local_refs[path] = norm(ref.read_text(encoding="utf-8"))
-            mc(["skill", "files", "upsert", sid, "--path", path,
-                "--content", local_refs[path], "--output", "json"])
-            print(f"  upserted {path}")
+    local_files = {}
+    for f in sorted(local_dir.rglob("*")):
+        if f.is_file() and f.name != "SKILL.md":
+            rel = f.relative_to(local_dir).as_posix()
+            local_files[rel] = norm(f.read_text(encoding="utf-8", errors="replace"))
+            mc(["skill", "files", "upsert", sid, "--path", rel,
+                "--content", local_files[rel], "--output", "json"])
     for f in mc_json(["skill", "files", "list", sid, "--output", "json"]) or []:
         p = f.get("path", "")
-        if p.startswith("references/") and p not in local_refs:
+        if p and p not in local_files:
             mc(["skill", "files", "delete", sid, "--path", p], check=False)
-            print(f"  pruned {p}")
-    return sid
+    print(f"skill: {action} {name} ({sid})  +{len(local_files)} files")
+    return name, sid
 
 
-# --- 3. agents -----------------------------------------------------------
+def import_design_skills(skills_index):
+    if not DESIGN_SKILLS_SRC.is_dir():
+        sys.exit(f"design skills source not found: {DESIGN_SKILLS_SRC}\n"
+                 "Set MULTICA_DESIGN_SKILLS_DIR to the dir containing the gd-* skills.")
+    dirs = sorted(d for d in DESIGN_SKILLS_SRC.iterdir()
+                  if d.is_dir() and d.name.startswith(DESIGN_PREFIX)
+                  and (d / "SKILL.md").is_file())
+    print(f"importing {len(dirs)} design skills from {DESIGN_SKILLS_SRC} ...")
+    for d in dirs:
+        import_skill_dir(d, skills_index)
+        skills_index = mc_json(["skill", "list", "--output", "json"])  # refresh after create
+
+
+# --- agents --------------------------------------------------------------
 def archive_legacy(agents):
     for name in LEGACY_AGENT_NAMES:
         a = find_by_name(agents, name)
@@ -206,20 +242,29 @@ def main():
     if "--no-daemon" not in sys.argv:
         ensure_daemon()
 
-    skill_id = ensure_skill()
+    skills_index = mc_json(["skill", "list", "--output", "json"])
+    _, cocos_id = import_skill_dir(COCOS_SKILL_DIR, skills_index)
+    if "--import-design-skills" in sys.argv:
+        skills_index = mc_json(["skill", "list", "--output", "json"])
+        import_design_skills(skills_index)
+
+    skills_index = mc_json(["skill", "list", "--output", "json"])
+    design_ids = [s["id"] for s in skills_index if s["name"].startswith(DESIGN_PREFIX)]
+    groups = {"cocos": [cocos_id], "design": design_ids}
 
     handle = current_handle()
     names = {r["key"]: f"{handle}'s {r['suffix']}" for r in ROLES}
+    # NB: Multica caps agent description at 255 chars — keep these short.
     descriptions = {
-        "dev": (f"Codes the MyDaoDun Cocos Creator 3.8.8 game in the local dir "
-                f"{PROJECT_ROOT}. One feature per branch+PR; hands off to "
-                f"'{names['review']}', never merges itself."),
-        "review": (f"Reviews code from '{names['dev']}' and art from '{names['art']}' "
-                   f"for MyDaoDun in {PROJECT_ROOT}. Gives feedback, then "
-                   f"approves+merges the PR and marks the issue Done."),
-        "art": (f"Produces art for MyDaoDun (images, audio, particle/animation effects) "
-                f"in {PROJECT_ROOT}. One deliverable per branch+PR; hands off to "
-                f"'{names['review']}', never merges itself."),
+        "design": ("Lead game designer for MyDaoDun. Designs concept/loop/systems/economy/"
+                   "narrative/UX/art via the gd-* skill suite; delegates build work to the "
+                   "Dev and Art agents and escalates high-impact choices to the human."),
+        "dev": ("Codes the MyDaoDun Cocos Creator game. One feature per branch+PR; pulls "
+                "art from the Art agent; hands off to the Code Review agent, never merges."),
+        "art": ("Produces MyDaoDun art — images, audio, particle/animation effects. One "
+                "deliverable per branch+PR; hands off to the Code Review agent, never merges."),
+        "review": ("Reviews code and art for MyDaoDun. Gives detailed feedback, then "
+                   "approves+merges the PR and marks the issue Done."),
     }
     print(f"handle: {handle}  agents: " + ", ".join(f"'{n}'" for n in names.values()))
 
@@ -234,8 +279,9 @@ def main():
         name = names[role["key"]]
         aid = ensure_agent(role, name, descriptions[role["key"]], names,
                            runtimes[provider], agents)
-        mc(["agent", "skills", "set", aid, "--skill-ids", skill_id, "--output", "json"])
-        print(f"  assigned skill {SKILL_NAME} -> '{name}'")
+        skill_ids = [i for g in role["skills"] for i in groups[g]]
+        mc(["agent", "skills", "set", aid, "--skill-ids", ",".join(skill_ids), "--output", "json"])
+        print(f"  assigned {len(skill_ids)} skill(s) -> '{name}'")
 
     print("\nDONE. Manage at:", f"{SERVER_URL}/mydaodun")
 
